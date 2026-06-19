@@ -175,6 +175,14 @@ func registerCursor(identifier: String, images: [CGImage], hotSpot: CGPoint,
     return err == .success
 }
 
+// Force WindowServer to repaint the on-screen cursor from the latest registration.
+// Without this, a re-registered cursor only appears after the cursor changes type,
+// so toggling on/off looks like it did nothing until you hover something.
+func forceCursorRedraw() {
+    CGDisplayHideCursor(CGMainDisplayID())
+    CGDisplayShowCursor(CGMainDisplayID())
+}
+
 // MARK: - Apply all
 
 func applyLeftyCursors() -> Int {
@@ -240,12 +248,121 @@ func restoreCursors() {
                                hotSpot: cursor.hotSpot, size: cursor.size,
                                frameCount: cursor.frameCount, frameDuration: cursor.frameDuration)
     }
+    forceCursorRedraw()
     print("Cursors restored.")
+}
+
+// MARK: - Menu bar app
+
+// Persisted on/off state. Defaults to ON (left-handed) the first time it runs.
+let kEnabledKey = "leftyEnabled"
+
+func leftyIsEnabled() -> Bool {
+    if UserDefaults.standard.object(forKey: kEnabledKey) == nil { return true }
+    return UserDefaults.standard.bool(forKey: kEnabledKey)
+}
+
+// Owns the flip state, re-applies when the system resets cursors, and restores on demand.
+final class CursorController {
+    private(set) var enabled: Bool = leftyIsEnabled()
+    private var timer: Timer?
+    private var lastSeed: Int32 = 0
+
+    func start() { enabled ? turnOn() : turnOff() }
+    func toggle() { enabled ? turnOff() : turnOn() }
+
+    func turnOn() {
+        enabled = true
+        UserDefaults.standard.set(true, forKey: kEnabledKey)
+        _ = applyLeftyCursors()
+        forceCursorRedraw()
+        lastSeed = CGSCurrentCursorSeed()
+        startWatching()
+    }
+
+    func turnOff() {
+        enabled = false
+        UserDefaults.standard.set(false, forKey: kEnabledKey)
+        stopWatching()
+        restoreCursors()   // already forces a redraw
+    }
+
+    private func startWatching() {
+        stopWatching()
+        // Re-apply the flip whenever the system swaps the cursor set out from under us.
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.enabled else { return }
+            let seed = CGSCurrentCursorSeed()
+            if seed != self.lastSeed {
+                _ = applyLeftyCursors()
+                self.lastSeed = CGSCurrentCursorSeed()
+            }
+        }
+    }
+
+    private func stopWatching() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let controller = CursorController()
+    var statusItem: NSStatusItem!
+    let toggleItem = NSMenuItem(title: "Flip Cursor for Left Hand",
+                                action: #selector(toggle), keyEquivalent: "")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "cursorarrow",
+                                           accessibilityDescription: "LeftyCursor")
+
+        let menu = NSMenu()
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit LeftyCursor",
+                                action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+
+        controller.start()
+        updateUI()
+    }
+
+    @objc func toggle() {
+        controller.toggle()
+        updateUI()
+    }
+
+    func updateUI() {
+        toggleItem.state = controller.enabled ? .on : .off
+    }
 }
 
 // MARK: - Entry point
 
 let args = CommandLine.arguments
+
+if args.contains("--menubar") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)   // menu-bar only, no Dock icon
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}
+
+if args.contains("--off") {
+    UserDefaults.standard.set(false, forKey: kEnabledKey)
+    restoreCursors()
+    exit(0)
+}
+
+if args.contains("--on") {
+    UserDefaults.standard.set(true, forKey: kEnabledKey)
+    _ = applyLeftyCursors()
+    forceCursorRedraw()
+    exit(0)
+}
 
 if args.contains("--restore") {
     restoreCursors()
@@ -258,6 +375,9 @@ if args.contains("--help") {
 
     Usage:
       leftycursor              Apply flipped cursors once
+      leftycursor --menubar    Run as a menu-bar app with an on/off toggle
+      leftycursor --on         Flip cursors and remember the choice
+      leftycursor --off        Restore cursors and remember the choice
       leftycursor --daemon     Apply and keep re-applying when system resets them
       leftycursor --restore    Restore original cursor orientation
       leftycursor --help       Show this help
